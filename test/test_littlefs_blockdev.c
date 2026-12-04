@@ -595,3 +595,135 @@ TEST_CASE("format blockdev does not consume caller handle", "[littlefs_bdl_geom]
 
     mock_bdl_destroy_handle(handle);
 }
+
+/* Logical mock: lcm(16, 16) = 16, raised to the 128-byte LittleFS minimum. */
+#define MOCK_BDL_LOGICAL_AUTO_BLOCK   128
+/* Does not divide MOCK_BDL_TEST_DISK_SIZE, so total size reveals which block size is in use. */
+#define MOCK_BDL_LOGICAL_LARGE_BLOCK  1536
+
+static mock_bdl_params_t mock_bdl_logical_params(void)
+{
+    mock_bdl_params_t p = mock_bdl_default_params();
+    p.erase_before_write = false;
+    p.and_type_write = false;
+    p.strict_erase_alignment = false;
+    return p;
+}
+
+static esp_err_t register_mock_bdl_with_block_size(esp_blockdev_handle_t handle, uint32_t bdl_block_size)
+{
+    const esp_vfs_littlefs_conf_t conf = {
+        .base_path = littlefs_base_path,
+        .blockdev = handle,
+        .bdl_block_size = bdl_block_size,
+        .format_if_mount_failed = true,
+    };
+    return esp_vfs_littlefs_register(&conf);
+}
+
+static size_t mock_bdl_total_bytes(esp_blockdev_handle_t handle)
+{
+    size_t total = 0, used = 0;
+    TEST_ESP_OK(esp_littlefs_blockdev_info(handle, &total, &used));
+    return total;
+}
+
+TEST_CASE("bdl logical custom block size is used for fresh format", "[littlefs_bdl_geom]")
+{
+    mock_bdl_params_t p = mock_bdl_logical_params();
+    esp_blockdev_handle_t handle = NULL;
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, true));
+
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, MOCK_BDL_LOGICAL_LARGE_BLOCK));
+    TEST_ASSERT_EQUAL((MOCK_BDL_TEST_DISK_SIZE / MOCK_BDL_LOGICAL_LARGE_BLOCK) * MOCK_BDL_LOGICAL_LARGE_BLOCK,
+                      mock_bdl_total_bytes(handle));
+
+    const char *fn = littlefs_base_path "/big.txt";
+    test_littlefs_create_file_with_text(fn, littlefs_test_hello_str);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+
+    /* Remount without resetting media: data persists with the same block size. */
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, false));
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, MOCK_BDL_LOGICAL_LARGE_BLOCK));
+    test_littlefs_read_file(fn);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+}
+
+TEST_CASE("bdl logical custom block size keeps existing filesystem", "[littlefs_bdl_geom]")
+{
+    mock_bdl_params_t p = mock_bdl_logical_params();
+    esp_blockdev_handle_t handle = NULL;
+    const char *fn = littlefs_base_path "/legacy.txt";
+
+    /* Existing user: filesystem formatted with the automatic block size. */
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, true));
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, 0));
+    TEST_ASSERT_EQUAL(MOCK_BDL_TEST_DISK_SIZE, mock_bdl_total_bytes(handle));
+    test_littlefs_create_file_with_text(fn, littlefs_test_hello_str);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+
+    /* Firmware update enables the larger block size: must mount the old FS, not reformat. */
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, false));
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, MOCK_BDL_LOGICAL_LARGE_BLOCK));
+    TEST_ASSERT_EQUAL(MOCK_BDL_TEST_DISK_SIZE, mock_bdl_total_bytes(handle));
+    test_littlefs_read_file(fn);
+
+    /* Explicit format migrates to the configured block size. */
+    TEST_ESP_OK(esp_littlefs_format_blockdev(handle));
+    TEST_ASSERT_EQUAL((MOCK_BDL_TEST_DISK_SIZE / MOCK_BDL_LOGICAL_LARGE_BLOCK) * MOCK_BDL_LOGICAL_LARGE_BLOCK,
+                      mock_bdl_total_bytes(handle));
+    FILE *f = fopen(fn, "r");
+    TEST_ASSERT_NULL(f);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+}
+
+TEST_CASE("bdl logical custom block size validation", "[littlefs_bdl_geom]")
+{
+    mock_bdl_params_t p = mock_bdl_logical_params();
+    esp_blockdev_handle_t handle = NULL;
+
+    /* A failed register releases the handle's context, so use a fresh handle per attempt. */
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, true));
+    /* Not a multiple of the automatic block size. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, register_mock_bdl_with_block_size(handle, MOCK_BDL_LOGICAL_AUTO_BLOCK + 16));
+    mock_bdl_destroy_handle(handle);
+
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, true));
+    /* Larger than the device. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, register_mock_bdl_with_block_size(handle, MOCK_BDL_TEST_DISK_SIZE * 2));
+    mock_bdl_destroy_handle(handle);
+}
+
+TEST_CASE("bdl logical mount detects block size from superblock", "[littlefs_bdl_geom]")
+{
+    mock_bdl_params_t p = mock_bdl_logical_params();
+    esp_blockdev_handle_t handle = NULL;
+    const char *fn = littlefs_base_path "/large.txt";
+    const size_t large_total = (MOCK_BDL_TEST_DISK_SIZE / MOCK_BDL_LOGICAL_LARGE_BLOCK) * MOCK_BDL_LOGICAL_LARGE_BLOCK;
+
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, true));
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, MOCK_BDL_LOGICAL_LARGE_BLOCK));
+    test_littlefs_create_file_with_text(fn, littlefs_test_hello_str);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+
+    /* Option turned back off: the large-block filesystem must still mount, not be reformatted. */
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, false));
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, 0));
+    TEST_ASSERT_EQUAL(large_total, mock_bdl_total_bytes(handle));
+    test_littlefs_read_file(fn);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+
+    /* Option changed to another non-automatic size: same expectation. */
+    TEST_ESP_OK(mock_bdl_create_custom(&handle, &p, false));
+    TEST_ESP_OK(register_mock_bdl_with_block_size(handle, 1024));
+    TEST_ASSERT_EQUAL(large_total, mock_bdl_total_bytes(handle));
+    test_littlefs_read_file(fn);
+    TEST_ESP_OK(esp_vfs_littlefs_unregister_blockdev(handle));
+    mock_bdl_destroy_handle(handle);
+}

@@ -68,6 +68,19 @@ typedef struct {
      * (e.g. `esp_vfs_littlefs_unregister_blockdev`).
      */
     esp_blockdev_handle_t blockdev;
+
+    /**
+     * LittleFS block size used when *formatting* a logical-mode block device (both
+     * `erase_before_write` and `and_type_write` clear). Ignored in classic mode.
+     *
+     * - 0: use CONFIG_LITTLEFS_BDL_LOGICAL_BLOCK_SIZE (whose default 0 means automatic).
+     * - Otherwise: must be a multiple of the automatic block size and <= disk size.
+     *
+     * An existing filesystem formatted with a different block size is still mounted with the
+     * size recorded in its superblock and is never reformatted because of this setting. Use
+     * esp_littlefs_format_blockdev() to migrate to the configured block size.
+     */
+    uint32_t bdl_block_size;
 #endif
 
     uint8_t format_if_mount_failed:1; /**< Format the file system if it fails to mount. */

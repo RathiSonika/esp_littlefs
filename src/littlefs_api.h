@@ -79,6 +79,10 @@ typedef struct {
     /** When true, BDL \c erase_before_write is false: LittleFS \c block_size is derived from read/program sizes
      *  (not geometry \c erase_size). Physical erase alignment is not enforced in this path. */
     bool                   bdl_logical_block_mode;
+    /** Logical mode only: automatic block size (lcm(read, prog), >= LittleFS minimum). */
+    lfs_size_t             bdl_auto_block_size;
+    /** Logical mode only: block size used for new formats (== bdl_auto_block_size unless configured). */
+    lfs_size_t             bdl_format_block_size;
 #endif
 
 #ifdef CONFIG_LITTLEFS_MMAP_PARTITION
