@@ -84,6 +84,34 @@ menu "LittleFS"
             data and reducing the number of disk accesses. Must be a multiple of
             the read and program sizes, and a factor of the block size (4096).
 
+    config LITTLEFS_BDL_LOGICAL_BLOCK_SIZE
+        int "Block size for logical (overwrite-capable) block devices"
+        default 0
+        range 0 1048576
+        help
+            Only used when mounting through an ESP-IDF block device (BDL) that
+            reports neither erase_before_write nor and_type_write, e.g. an FTL /
+            wear-leveling layer such as SPI NAND Dhara. Can be overridden per
+            mount with esp_vfs_littlefs_conf_t.bdl_block_size.
+
+            0 (default) keeps the automatic block size: lcm(read_size, prog_size),
+            rounded up to the LittleFS minimum. On SPI NAND this equals the page
+            size (e.g. 2048), which makes CTZ file traversal and per-block erase
+            (trim) overhead dominate throughput.
+
+            A larger value (e.g. 65536) reduces that overhead. It must be a
+            multiple of the automatic block size; a power-of-two multiple is
+            recommended. If it does not divide the device size, the trailing
+            remainder is left unused. Each file larger than the inline limit
+            and each directory occupies at least one block, so large values
+            waste space with many small files.
+
+            The value is only applied when a filesystem is formatted. An existing
+            filesystem created with a different block size (e.g. before this
+            option was enabled or changed) keeps mounting with its recorded size
+            and is never reformatted because of this option; call
+            esp_littlefs_format_blockdev() to migrate it.
+
     config LITTLEFS_BLOCK_CYCLES
         int "LittleFS wear-leveling block cycles"
         default 512

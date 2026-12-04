@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "littlefs_api.h"
 #include <inttypes.h>
+#include <string.h>
 #include <dirent.h>
 #include <sys/dirent.h>
 #include <errno.h>
@@ -133,7 +134,10 @@ static esp_err_t esp_littlefs_get_empty(int *index);
 static void      esp_littlefs_free(esp_littlefs_t ** efs);
 static int       esp_littlefs_flags_conv(int m);
 #if ESP_LITTLEFS_HAS_BLOCKDEV
-static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_handle_t blockdev, bool read_only);
+static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_handle_t blockdev, bool read_only,
+                                            uint32_t bdl_block_size);
+static esp_err_t esp_littlefs_bdl_set_block_size(esp_littlefs_t *efs, lfs_size_t block_sz);
+static int esp_littlefs_bdl_mount(esp_littlefs_t *efs);
 #endif
 
 #if CONFIG_LITTLEFS_USE_MTIME
@@ -267,8 +271,15 @@ esp_err_t format_from_efs(esp_littlefs_t *efs)
 #endif
 #if ESP_LITTLEFS_HAS_BLOCKDEV
         if (efs->bdl_handle) {
-            const esp_blockdev_geometry_t *g = &efs->bdl_handle->geometry;
-            efs->cfg.block_count = g->disk_size ? g->disk_size / efs->cfg.block_size : efs->cfg.block_count;
+            if (efs->bdl_logical_block_mode) {
+                /* May have been mounted with the automatic size of a pre-existing filesystem. */
+                if (esp_littlefs_bdl_set_block_size(efs, efs->bdl_format_block_size) != ESP_OK) {
+                    return ESP_FAIL;
+                }
+            } else {
+                const esp_blockdev_geometry_t *g = &efs->bdl_handle->geometry;
+                efs->cfg.block_count = g->disk_size ? g->disk_size / efs->cfg.block_size : efs->cfg.block_count;
+            }
             res = lfs_format(efs->fs, &efs->cfg);
         } else
 #endif
@@ -1138,11 +1149,11 @@ static size_t esp_littlefs_bdl_pick_cache_size(size_t block_sz, size_t read_sz, 
         max_cache = block_sz;
     }
 
-    /* Round max_cache down to the nearest multiple of unit.
-     * Because callers guarantee block_sz % unit == 0, any multiple of unit
-     * that is <= block_sz will also divide block_sz. */
+    /* Largest multiple of unit <= max_cache that divides block_sz (block_sz % unit == 0, so unit always works). */
     size_t c = (max_cache / unit) * unit;
-    assert(c == 0 || block_sz % c == 0);
+    while (c > 0 && block_sz % c != 0) {
+        c -= unit;
+    }
 
     if (c == 0) {
         ESP_LOGE(ESP_LITTLEFS_TAG, "No valid cache_size <= %u for block=%u read=%u prog=%u",
@@ -1151,7 +1162,100 @@ static size_t esp_littlefs_bdl_pick_cache_size(size_t block_sz, size_t read_sz, 
     return c;
 }
 
-static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_handle_t blockdev, bool read_only)
+/**
+ * Apply a LittleFS block size to a BDL context (block_count, cache_size, metadata_max).
+ * Requires cfg.read_size/prog_size to be set and block_sz to be a multiple of both.
+ */
+static esp_err_t esp_littlefs_bdl_set_block_size(esp_littlefs_t *efs, lfs_size_t block_sz)
+{
+    const esp_blockdev_geometry_t *g = &efs->bdl_handle->geometry;
+
+    efs->cfg.block_size = block_sz;
+    efs->cfg.block_count = g->disk_size / block_sz;
+    if (efs->cfg.block_count == 0) {
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid blockdev geometry: block_count=0 (disk_size=%" PRIu64 ", block_size=%u)",
+                 (uint64_t)g->disk_size, (unsigned)block_sz);
+        return ESP_ERR_INVALID_ARG;
+    }
+    efs->cfg.cache_size = esp_littlefs_bdl_pick_cache_size(block_sz, efs->cfg.read_size, efs->cfg.prog_size);
+    if (efs->cfg.cache_size == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* Keep metadata logs as small as with the automatic block size: large blocks only help file data. */
+    efs->cfg.metadata_max = (efs->bdl_logical_block_mode && block_sz > efs->bdl_auto_block_size)
+                                    ? efs->bdl_auto_block_size : 0;
+
+    ESP_LOGD(ESP_LITTLEFS_TAG, "BDL %s mode: block=%u count=%u read=%u prog=%u cache=%u metadata_max=%u",
+             efs->bdl_logical_block_mode ? "logical" : "classic", (unsigned)efs->cfg.block_size,
+             (unsigned)efs->cfg.block_count, (unsigned)efs->cfg.read_size, (unsigned)efs->cfg.prog_size,
+             (unsigned)efs->cfg.cache_size, (unsigned)efs->cfg.metadata_max);
+    return ESP_OK;
+}
+
+/**
+ * Read the block size recorded in the superblock at the start of block 0 (layout per littlefs SPEC.md:
+ * "littlefs" magic at offset 8, little-endian block_size at offset 24). Returns 0 if not found.
+ * The result is only a hint; lfs_mount() still validates the superblock CRC.
+ */
+static lfs_size_t esp_littlefs_bdl_probe_block_size(esp_littlefs_t *efs)
+{
+    esp_blockdev_handle_t dev = efs->bdl_handle;
+    const size_t probe_len = ((28 + efs->cfg.read_size - 1) / efs->cfg.read_size) * efs->cfg.read_size;
+    if (probe_len > dev->geometry.disk_size) {
+        return 0;
+    }
+    uint8_t *buf = esp_littlefs_calloc(1, probe_len);
+    if (!buf) {
+        return 0;
+    }
+    lfs_size_t found = 0;
+    if (dev->ops->read(dev, buf, probe_len, 0, probe_len) == ESP_OK && memcmp(&buf[8], "littlefs", 8) == 0) {
+        found = (lfs_size_t)buf[24] | ((lfs_size_t)buf[25] << 8) |
+                ((lfs_size_t)buf[26] << 16) | ((lfs_size_t)buf[27] << 24);
+    }
+    free(buf);
+
+    if (found == 0 || found % efs->bdl_auto_block_size != 0 || found > dev->geometry.disk_size) {
+        return 0;
+    }
+    return found;
+}
+
+/**
+ * Mount a logical BDL whose configured block size differs from the automatic one.
+ * Tries the configured size first; on failure retries with the block size recorded in the on-disk
+ * superblock, then with the automatic size, so filesystems formatted with a different block size keep
+ * working. On total failure the configured size is restored so a subsequent format uses it.
+ */
+static int esp_littlefs_bdl_mount(esp_littlefs_t *efs)
+{
+    int res = lfs_mount(efs->fs, &efs->cfg);
+    if (res == LFS_ERR_OK || !efs->bdl_handle || !efs->bdl_logical_block_mode) {
+        return res;
+    }
+
+    const lfs_size_t candidates[] = { esp_littlefs_bdl_probe_block_size(efs), efs->bdl_auto_block_size };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        const lfs_size_t bs = candidates[i];
+        if (bs == 0 || bs == efs->bdl_format_block_size || (i > 0 && bs == candidates[0])) {
+            continue;
+        }
+        if (esp_littlefs_bdl_set_block_size(efs, bs) != ESP_OK) {
+            continue;
+        }
+        if (lfs_mount(efs->fs, &efs->cfg) == LFS_ERR_OK) {
+            ESP_LOGI(ESP_LITTLEFS_TAG,
+                     "Existing filesystem uses block_size=%u; keeping it. Reformat to use block_size=%u.",
+                     (unsigned)bs, (unsigned)efs->bdl_format_block_size);
+            return LFS_ERR_OK;
+        }
+    }
+    esp_littlefs_bdl_set_block_size(efs, efs->bdl_format_block_size);
+    return res;
+}
+
+static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_handle_t blockdev, bool read_only,
+                                            uint32_t bdl_block_size)
 {
     const esp_blockdev_flags_t *f = &blockdev->device_flags;
     const esp_blockdev_ops_t *ops = blockdev->ops;
@@ -1255,6 +1359,24 @@ static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_h
                      (uint64_t)g->disk_size, (unsigned)erase_size, (unsigned)read_size, (unsigned)write_size);
             return ESP_ERR_INVALID_ARG;
         }
+
+        size_t requested = bdl_block_size ? bdl_block_size : CONFIG_LITTLEFS_BDL_LOGICAL_BLOCK_SIZE;
+        if (requested == 0) {
+            requested = erase_size;
+        }
+        if ((requested % erase_size) != 0 || g->disk_size < requested) {
+            ESP_LOGE(ESP_LITTLEFS_TAG,
+                     "Logical BDL: block size (%u) must be a multiple of the automatic logical block size (%u) and <= disk_size (%" PRIu64 ")",
+                     (unsigned)requested, (unsigned)erase_size, (uint64_t)g->disk_size);
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (g->disk_size % requested != 0) {
+            ESP_LOGW(ESP_LITTLEFS_TAG, "Logical BDL: last %" PRIu64 " bytes unused with block_size=%u",
+                     (uint64_t)(g->disk_size % requested), (unsigned)requested);
+        }
+        (*efs)->bdl_auto_block_size = erase_size;
+        (*efs)->bdl_format_block_size = requested;
+        erase_size = requested;
     }
 
     if (read_size > erase_size || write_size > erase_size) {
@@ -1288,16 +1410,9 @@ static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_h
         // block device configuration
         (*efs)->cfg.read_size = read_size;
         (*efs)->cfg.prog_size = write_size;
-        (*efs)->cfg.block_size = erase_size;
-        (*efs)->cfg.block_count = g->disk_size / (*efs)->cfg.block_size;
-        if ((*efs)->cfg.block_count == 0) {
-            ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid blockdev geometry: block_count=0 (disk_size=%" PRIu64 ", block_size=%u)",
-                     (uint64_t)g->disk_size, (unsigned)(*efs)->cfg.block_size);
-            return ESP_ERR_INVALID_ARG;
-        }
-        (*efs)->cfg.cache_size = esp_littlefs_bdl_pick_cache_size(erase_size, read_size, write_size);
-        if ((*efs)->cfg.cache_size == 0) {
-            return ESP_ERR_INVALID_ARG;
+        esp_err_t err = esp_littlefs_bdl_set_block_size(*efs, erase_size);
+        if (err != ESP_OK) {
+            return err;
         }
         (*efs)->cfg.lookahead_size = CONFIG_LITTLEFS_LOOKAHEAD_SIZE;
         (*efs)->cfg.block_cycles = CONFIG_LITTLEFS_BLOCK_CYCLES;
@@ -1485,7 +1600,7 @@ static esp_err_t esp_littlefs_init(const esp_vfs_littlefs_conf_t* conf, int *ind
 #endif
 #if ESP_LITTLEFS_HAS_BLOCKDEV
     if (conf->blockdev) {
-        err = esp_littlefs_init_blockdev(&efs, conf->blockdev, conf->read_only);
+        err = esp_littlefs_init_blockdev(&efs, conf->blockdev, conf->read_only, conf->bdl_block_size);
         if (err != ESP_OK) {
             goto exit;
         }
@@ -1513,7 +1628,14 @@ static esp_err_t esp_littlefs_init(const esp_vfs_littlefs_conf_t* conf, int *ind
     if(!conf->dont_mount){
         int res;
 
-        res = lfs_mount(efs->fs, &efs->cfg);
+#if ESP_LITTLEFS_HAS_BLOCKDEV
+        if (efs->bdl_handle) {
+            res = esp_littlefs_bdl_mount(efs);
+        } else
+#endif
+        {
+            res = lfs_mount(efs->fs, &efs->cfg);
+        }
 
         if (conf->format_if_mount_failed && res != LFS_ERR_OK) {
             ESP_LOGW(ESP_LITTLEFS_TAG, "mount failed, %s (%i). formatting...", esp_littlefs_errno(res), res);
